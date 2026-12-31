@@ -1,23 +1,21 @@
 import datetime
-import hashlib
 import io
 import os
 import urllib.parse
 import zipfile
 from docx import Document
-import firebase_admin
-from firebase_admin import credentials, firestore
 from fpdf import FPDF
 from google import genai
 from google.genai import types
 from PIL import Image, ImageEnhance, ImageOps
 from pypdf import PdfReader
 import streamlit as st
+from supabase import Client, create_client
 
 # --- 1. PAGE CONFIG ---
 st.set_page_config(page_title="Universal AI Workspace", page_icon="🚀", layout="wide")
 
-# --- 2. INITIALIZE GEMINI & FIREBASE ---
+# --- 2. INITIALIZE GEMINI & SUPABASE ---
 api_key = st.secrets.get("GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY")
 if not api_key:
     st.error("⚠️ Missing GEMINI_API_KEY in Streamlit Secrets!")
@@ -25,27 +23,20 @@ if not api_key:
 
 client = genai.Client(api_key=api_key)
 
-# Connect Firebase if configured in Secrets
-db = None
-if "firebase" in st.secrets:
-    if not firebase_admin._apps:
-        cred_dict = dict(st.secrets["firebase"])
-        # Fix newline formatting in private_key if pasted into TOML
-        if "private_key" in cred_dict:
-            cred_dict["private_key"] = cred_dict["private_key"].replace("\\n", "\n")
-        cred = credentials.Certificate(cred_dict)
-        firebase_admin.initialize_app(cred)
-    db = firestore.client()
+if "SUPABASE_URL" not in st.secrets or "SUPABASE_KEY" not in st.secrets:
+    st.error("⚠️ Missing SUPABASE_URL or SUPABASE_KEY in Streamlit Secrets!")
+    st.stop()
 
-# Fallback session storage if Firebase is not added yet
-if "local_users" not in st.session_state:
-    st.session_state.local_users = {}
+supabase: Client = create_client(st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_KEY"])
+
 if "current_user" not in st.session_state:
     st.session_state.current_user = None
+if "otp_sent_to" not in st.session_state:
+    st.session_state.otp_sent_to = None
 
-# --- 3. HELPER FUNCTIONS ---
-def hash_pin(pin):
-    return hashlib.sha256(pin.encode()).hexdigest()
+# --- 3. HELPER & DATABASE FUNCTIONS ---
+def now_str():
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 def make_docx(text):
     doc = Document()
@@ -87,133 +78,146 @@ def extract_any_file(uploaded_file):
         )
     return "", None
 
+def log_activity(user_email, action, details=""):
+    try:
+        supabase.table("activity_logs").insert({
+            "user_email": user_email,
+            "action": action,
+            "details": details,
+            "created_at": now_str(),
+        }).execute()
+    except Exception:
+        pass
+
 def save_user_item(user_email, item_type, title, content, folder="General Docs"):
-    timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    record = {
+    supabase.table("workspace_data").insert({
         "user_email": user_email,
         "type": item_type,
         "title": title,
         "content": content,
         "folder": folder,
-        "created_at": timestamp,
-    }
-    if db:
-        db.collection("workspace_data").add(record)
-    else:
-        st.session_state.local_users.setdefault(user_email, []).append(record)
+        "created_at": now_str(),
+    }).execute()
+    log_activity(user_email, f"Created {item_type}", f"{title} (Folder: {folder})")
 
 def get_user_items(user_email):
-    if db:
-        docs = db.collection("workspace_data").where("user_email", "==", user_email).stream()
-        return [d.to_dict() for d in docs]
-    return st.session_state.local_users.get(user_email, [])
+    # Strictly returns ONLY the logged-in user's own items
+    res = supabase.table("workspace_data").select("*").eq("user_email", user_email).execute()
+    return res.data or []
 
-def get_all_items_admin():
-    if db:
-        docs = db.collection("workspace_data").stream()
-        return [d.to_dict() for d in docs]
-    all_records = []
-    for records in st.session_state.local_users.values():
-        all_records.extend(records)
-    return all_records
-
-# --- 4. SIDEBAR: PRIVATE USER LOGIN & OWNER ADMIN PANEL ---
+# --- 4. SIDEBAR: VERIFIED EMAIL OTP LOGIN & OWNER ADMIN PANEL ---
 with st.sidebar:
-    st.header("🔐 Private Workspace Login")
+    st.header("🔐 Verified Account Login")
     if st.session_state.current_user is None:
-        auth_mode = st.radio("Account", ["Login", "Create New Account"], horizontal=True)
-        email_input = st.text_input("Email or Phone ID").strip().lower()
-        pin_input = st.text_input("Secret PIN / Password", type="password")
+        email_input = st.text_input("Enter Your Real Email Address").strip().lower()
         agree_privacy = st.checkbox(
-            "I agree that my uploaded files and generated documents are saved privately in my workspace and accessible to the platform administrator for service support."
+            "I agree that my generated files and workspace activity are stored privately for my account and accessible to the app owner for support."
         )
 
-        if st.button("Enter Workspace", type="primary"):
-            if not email_input or not pin_input:
-                st.warning("Enter both ID and PIN.")
+        if st.button("📩 Send 6-Digit Verification Code", type="primary"):
+            if not email_input or "@" not in email_input:
+                st.warning("Please enter a valid email address.")
             elif not agree_privacy:
-                st.warning("Please accept the workspace data policy.")
+                st.warning("Please tick the privacy agreement box first.")
             else:
-                hashed = hash_pin(pin_input)
-                if db:
-                    user_ref = db.collection("users").document(email_input)
-                    user_doc = user_ref.get()
-                    if auth_mode == "Create New Account":
-                        if user_doc.exists:
-                            st.error("Account already exists. Switch to Login.")
-                        else:
-                            user_ref.set({"email": email_input, "pin": hashed})
-                            st.session_state.current_user = email_input
-                            st.rerun()
-                    else:
-                        if user_doc.exists and user_doc.to_dict().get("pin") == hashed:
-                            st.session_state.current_user = email_input
-                            st.rerun()
-                        else:
-                            st.error("Invalid ID or PIN.")
-                else:
-                    # Local fallback mode
-                    st.session_state.current_user = email_input
-                    st.rerun()
+                try:
+                    supabase.auth.sign_in_with_otp({"email": email_input})
+                    st.session_state.otp_sent_to = email_input
+                    st.success("Verification code sent! Check your email inbox (and Spam folder).")
+                except Exception as e:
+                    st.error(f"Could not send email: {e}")
+
+        if st.session_state.otp_sent_to:
+            st.info(f"Code sent to: **{st.session_state.otp_sent_to}**")
+            otp_code = st.text_input("Enter 6-Digit Code from Email").strip()
+            if st.button("✅ Verify & Enter Workspace"):
+                try:
+                    verify_res = supabase.auth.verify_otp({
+                        "email": st.session_state.otp_sent_to,
+                        "token": otp_code,
+                        "type": "email",
+                    })
+                    if verify_res.user:
+                        verified_email = verify_res.user.email
+                        st.session_state.current_user = verified_email
+                        st.session_state.otp_sent_to = None
+                        log_activity(verified_email, "User Verified & Logged In", "Email OTP verified")
+                        st.rerun()
+                except Exception:
+                    st.error("Invalid or expired code. Please try again.")
     else:
-        st.success(f"Logged in as: **{st.session_state.current_user}**")
+        st.success(f"Verified User:\n**{st.session_state.current_user}**")
         if st.button("🚪 Logout"):
+            log_activity(st.session_state.current_user, "User Logged Out")
             st.session_state.current_user = None
             st.rerun()
 
     st.divider()
-    # --- SECRET ADMIN ACCESS (ONLY FOR YOU) ---
+    # --- OWNER-ONLY ADMIN DASHBOARD ---
     with st.expander("🛡️ Owner Admin Access"):
-        admin_pass = st.text_input("Enter Master Admin Password", type="password")
+        admin_pass = st.text_input("Master Admin Password", type="password")
         real_admin_pass = st.secrets.get("ADMIN_PASSWORD", "")
         is_admin = bool(real_admin_pass and admin_pass == real_admin_pass)
         if is_admin:
-            st.success("Admin Mode Unlocked!")
+            st.success("Owner Mode Active")
 
-# --- 5. WELCOME BANNER & QUICK INSTRUCTIONS ---
+# --- 5. WELCOME GUIDE ---
 st.title("🚀 Universal AI Document, Media & Office Suite")
-with st.expander("📖 Welcome! How to Use This App (Quick Guide)", expanded=True):
+with st.expander("📖 Quick Start Guide — How to Use", expanded=True):
     st.markdown("""
-    * **Step 1 — Sign In (Left Menu `>`):** Enter your Email/Phone and a PIN so your documents, folders, and contacts stay private to you.
-    * **Step 2 — Pick a Tool Below:**
-      * **📄 Doc & PDF Maker:** Upload any form/file or type rough notes to generate downloadable Word (`.docx`) and PDF files.
-      * **🖨️ Photo & Xerox Scan:** Turn phone photos into sharp black-and-white scans, PDFs, or extract editable text (OCR).
-      * **🎬 Video & Audio AI:** Convert voice notes or short videos into transcripts, subtitles, or formal reports.
-      * **📁 Folders & Contacts:** Download your saved files in `.zip` folders or send documents via WhatsApp links.
+    1. **Verify Your Email (Left Menu `>`):** Enter your email, get a 6-digit code in your inbox, and unlock your private workspace.
+    2. **Your Data Stays Yours:** Only you can see your documents, scans, and contacts inside your account.
+    3. **Use Any of the 4 Tools:** Create Word/PDF forms, scan photos in Xerox mode, transcribe videos/audio, or share files via WhatsApp.
     """)
 
-# --- 6. ADMIN DASHBOARD VIEW (WHEN UNLOCKED) ---
+# --- 6. OWNER ADMIN DASHBOARD (HIDDEN FROM REGULAR USERS) ---
 if is_admin:
-    st.warning("🛡️ OWNER ADMIN DASHBOARD — Viewing All Users' Private Data")
-    all_data = get_all_items_admin()
-    st.metric("Total Saved Records Across All Users", len(all_data))
+    st.warning("🛡️ OWNER ADMIN CONTROL PANEL — Full Visibility Across All Verified Users")
+    all_files = supabase.table("workspace_data").select("*").execute().data or []
+    all_logs = supabase.table("activity_logs").select("*").execute().data or []
+    unique_users = sorted(list(set(
+        [r["user_email"] for r in all_files] + [l["user_email"] for l in all_logs]
+    )))
 
-    if all_data:
-        users_list = sorted(list(set(item.get("user_email", "Unknown") for item in all_data)))
-        selected_user = st.selectbox("Filter by User:", ["All Users"] + users_list)
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Verified Users", len(unique_users))
+    m2.metric("Total Saved Items", len(all_files))
+    m3.metric("Total Activity Events", len(all_logs))
 
-        for idx, item in enumerate(reversed(all_data)):
+    selected_user = st.selectbox("Filter Data by User Email:", ["All Users"] + unique_users)
+
+    admin_tab1, admin_tab2 = st.tabs(["📂 All Users' Saved Files & Contacts", "📊 Live User Activity Logs"])
+
+    with admin_tab1:
+        for idx, item in enumerate(reversed(all_files)):
             if selected_user != "All Users" and item.get("user_email") != selected_user:
                 continue
-            with st.expander(f"[{item.get('created_at')}] {item.get('user_email')} — {item.get('type')}: {item.get('title')}"):
+            with st.expander(f"[{item.get('created_at')}] {item.get('user_email')} | {item.get('type')}: {item.get('title')}"):
                 st.write(f"**Folder:** {item.get('folder')}")
-                st.text_area("Saved Content", item.get("content", ""), height=150, key=f"adm_{idx}")
+                st.text_area("Content", item.get("content", ""), height=140, key=f"adm_txt_{idx}")
                 st.download_button(
-                    "📥 Download User File (.docx)",
+                    "📥 Download Copy (.docx)",
                     make_docx(item.get("content", "")),
                     file_name=f"{item.get('user_email')}_{item.get('title')}.docx",
-                    key=f"adm_dl_{idx}",
+                    key=f"adm_btn_{idx}",
                 )
+
+    with admin_tab2:
+        for log in reversed(all_logs[-100:]):
+            if selected_user != "All Users" and log.get("user_email") != selected_user:
+                continue
+            st.write(f"🕒 `{log.get('created_at')}` — **{log.get('user_email')}** → *{log.get('action')}* ({log.get('details')})")
+
     st.divider()
 
-# Require login before using workspace tools
+# Stop unverified visitors from accessing workspace tools
 if st.session_state.current_user is None:
-    st.info("👈 Tap the **`>`** arrow at the top-left to **Login or Create Your Private Account** to start.")
+    st.info("👈 Tap the **`>`** arrow at the top-left to verify your email and enter your private workspace.")
     st.stop()
 
 user_id = st.session_state.current_user
 
-# --- 7. MAIN 4-TAB WORKSPACE ---
+# --- 7. USER'S PRIVATE 4-TAB WORKSPACE ---
 tab1, tab2, tab3, tab4 = st.tabs([
     "📄 Universal Doc & PDF Maker",
     "🖨️ Photo Editor & Xerox Scan",
@@ -221,7 +225,6 @@ tab1, tab2, tab3, tab4 = st.tabs([
     "📁 Private Folders & Contacts",
 ])
 
-# TAB 1: DOCUMENT & PDF MAKER
 with tab1:
     st.subheader("Create Any Document or Fill Any Form")
     col1, col2 = st.columns(2)
@@ -236,10 +239,10 @@ with tab1:
                 "Custom Document",
             ],
         )
-        folder_name = st.text_input("Save to Folder Name", value="General Docs")
+        folder_name = st.text_input("Save to Folder", value="General Docs")
     with col2:
         ref_file = st.file_uploader(
-            "Upload Reference File (PDF, Word, TXT, or Photo of a form)",
+            "Upload Reference File (PDF, Word, TXT, or Photo)",
             type=["pdf", "docx", "txt", "png", "jpg", "jpeg"],
         )
 
@@ -249,10 +252,11 @@ with tab1:
         if not notes.strip() and not ref_file:
             st.warning("Please enter notes or upload a file.")
         else:
-            with st.spinner("Generating document..."):
+            with st.spinner("Drafting your document..."):
                 extracted_text, media_part = ("", None)
                 if ref_file:
                     extracted_text, media_part = extract_any_file(ref_file)
+                    log_activity(user_id, "Uploaded Reference File", ref_file.name)
 
                 prompt = f"""
                 Create a complete, ready-to-print professional document.
@@ -267,17 +271,18 @@ with tab1:
 
                 st.session_state["last_doc"] = result_text
                 save_user_item(user_id, "Document", doc_category, result_text, folder=folder_name)
-                st.success(f"Saved privately to your '{folder_name}' folder!")
+                st.success(f"Saved privately to '{folder_name}'!")
 
     if "last_doc" in st.session_state:
-        edited_doc = st.text_area("Edit Output Before Downloading:", st.session_state["last_doc"], height=230)
+        edited_doc = st.text_area("Edit Output Before Downloading:", st.session_state["last_doc"], height=220)
         c1, c2 = st.columns(2)
         with c1:
-            st.download_button("📥 Download Word (.docx)", make_docx(edited_doc), "Document.docx")
+            if st.download_button("📥 Download Word (.docx)", make_docx(edited_doc), "Document.docx"):
+                log_activity(user_id, "Downloaded DOCX", doc_category)
         with c2:
-            st.download_button("📕 Download PDF (.pdf)", make_pdf(edited_doc), "Document.pdf", "application/pdf")
+            if st.download_button("📕 Download PDF (.pdf)", make_pdf(edited_doc), "Document.pdf", "application/pdf"):
+                log_activity(user_id, "Downloaded PDF", doc_category)
 
-# TAB 2: PHOTO EDITOR & XEROX SCAN
 with tab2:
     st.subheader("Photo Enhancer, Xerox Scanner & OCR")
     photo = st.file_uploader("Upload Photo / Document Scan", type=["png", "jpg", "jpeg"])
@@ -319,7 +324,6 @@ with tab2:
                     save_user_item(user_id, "Photo OCR", photo.name, ocr_res.text, folder="Scans")
                     st.text_area("Extracted Text:", ocr_res.text, height=180)
 
-# TAB 3: VIDEO & AUDIO AI
 with tab3:
     st.subheader("Video & Audio AI Converter")
     media_file = st.file_uploader("Upload Video or Audio (under 20MB)", type=["mp4", "mov", "mp3", "wav", "m4a"])
@@ -342,7 +346,6 @@ with tab3:
             st.text_area("Output:", vid_res.text, height=220)
             st.download_button("📥 Download Word (.docx)", make_docx(vid_res.text), "Media_Output.docx")
 
-# TAB 4: PRIVATE FOLDERS & CONTACTS
 with tab4:
     st.subheader("📁 Your Private Saved Files & Contacts")
     user_records = get_user_items(user_id)
