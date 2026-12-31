@@ -4,4 +4,4 @@ python-docx
 pypdf
 fpdf2
 Pillow
-firebase-admin
+supabase
